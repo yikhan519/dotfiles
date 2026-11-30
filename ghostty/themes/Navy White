@@ -1,0 +1,25 @@
+# Matches the light palette in ~/.config/nvim/lua/plugins/screenshot-look.lua.
+background = #ffffff
+foreground = #172e4e
+selection-background = #dce8f6
+selection-foreground = cell-foreground
+cursor-color = #172e4e
+cursor-text = #ffffff
+split-divider-color = #c7d8eb
+
+palette = 0=#172e4e
+palette = 1=#1d3b62
+palette = 2=#315475
+palette = 3=#3f5d82
+palette = 4=#234d7e
+palette = 5=#365982
+palette = 6=#2b597f
+palette = 7=#4a6685
+palette = 8=#526c89
+palette = 9=#264b77
+palette = 10=#3a5d86
+palette = 11=#48688b
+palette = 12=#315c86
+palette = 13=#40668d
+palette = 14=#375e86
+palette = 15=#243f63

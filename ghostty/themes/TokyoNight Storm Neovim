@@ -1,0 +1,25 @@
+# Matches the TokyoNight Storm overrides in ~/.config/nvim/lua/plugins/screenshot-look.lua.
+background = #292b40
+foreground = #cdd3ef
+cursor-color = #cdd3ef
+cursor-text = #292b40
+selection-background = #2e3c64
+selection-foreground = cell-foreground
+split-divider-color = #444961
+
+palette = 0=#1d202f
+palette = 1=#f7768e
+palette = 2=#c3d799
+palette = 3=#eac78e
+palette = 4=#91b9ed
+palette = 5=#dca6dd
+palette = 6=#88cfd3
+palette = 7=#a9b1d6
+palette = 8=#414868
+palette = 9=#ff899d
+palette = 10=#cbe983
+palette = 11=#f6d5a3
+palette = 12=#9fc7fc
+palette = 13=#eeb2ef
+palette = 14=#6fe2e8
+palette = 15=#cdd3ef
