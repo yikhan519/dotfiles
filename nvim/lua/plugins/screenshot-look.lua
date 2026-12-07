@@ -115,7 +115,26 @@ return {
     "folke/snacks.nvim",
     opts = {
       indent = { chunk = { enabled = true, char = { arrow = "─" } } },
-      picker = { sources = { explorer = { layout = { layout = { position = "left", width = 30 } } } } },
+      picker = {
+        sources = {
+          explorer = {
+            layout = { layout = { position = "left", width = 30 } },
+            actions = {
+              open_selected = function(picker, item, action)
+                if item and not item.dir and item.file and item.file:lower():match("%.pdf$") then
+                  -- Open even from filtered results, where confirm normally just reveals the file.
+                  return Snacks.picker.actions.jump(picker, item, action)
+                end
+                picker:action("confirm")
+              end,
+            },
+            win = {
+              list = { keys = { ["<CR>"] = "open_selected" } },
+              input = { keys = { ["<CR>"] = { "open_selected", mode = { "n", "i" } } } },
+            },
+          },
+        },
+      },
     },
   },
 }

@@ -38,9 +38,11 @@ local function set_lines(preview, lines)
   vim.bo[preview.buf].modifiable = false
 end
 
-local function delete_image(preview)
-  if preview.width then
-    preview.terminal.request({ a = "d", d = "I", i = preview.id })
+local image_serial = vim.fn.getpid() * 37
+
+local function delete_image(preview, image)
+  if image then
+    preview.terminal.request({ a = "d", d = "I", i = image.id })
   end
 end
 
@@ -58,8 +60,19 @@ local function viewport(preview)
   }
 end
 
+local function visible(preview)
+  if preview.closed then
+    return false
+  end
+  if preview.win and api.nvim_win_is_valid(preview.win) and api.nvim_win_get_buf(preview.win) == preview.buf then
+    return true
+  end
+  preview.win = vim.fn.win_findbuf(preview.buf)[1]
+  return preview.win ~= nil
+end
+
 local function draw(preview)
-  if not preview.width or not api.nvim_win_is_valid(preview.win) then
+  if not preview.width or not visible(preview) then
     return
   end
 
@@ -84,13 +97,13 @@ local function draw(preview)
   local top = clamp(center_top + preview.pan_y, 0, max_top)
   preview.pan_x, preview.pan_y = left - center_left, top - center_top
 
-  vim.wo[preview.win].winbar = (" PDF %d/%d  %.0f%%%% %%= +/- 缩放  0 整页  w 适宽 ")
+  vim.wo[preview.win].winbar = (" PDF %d/%d  %.0f%%%% %%= j/k 翻页  +/- 缩放  0 整页  w 适宽 ")
     :format(preview.page, preview.pages, zoom * 100)
   if preview.placed_cols ~= cols or preview.placed_rows ~= rows then
     preview.terminal.request({ a = "p", U = 1, C = 1, i = preview.id, p = 1, c = cols, r = rows })
     preview.placed_cols, preview.placed_rows = cols, rows
   end
-  local highlight = "LatexPreview" .. preview.id
+  local highlight = "LatexPreview" .. preview.buf
   api.nvim_set_hl(0, highlight, { fg = preview.id, nocombine = true })
   set_lines(preview, vim.fn['repeat']({ "" }, visible_rows))
 
@@ -112,20 +125,29 @@ local function png_dimension(png, offset)
   return ((a * 256 + b) * 256 + c) * 256 + d
 end
 
-local function show_page(preview, png, page, pages)
-  delete_image(preview)
-  preview.width, preview.height = png_dimension(png, 17), png_dimension(png, 21)
-  preview.page, preview.pages, preview.requested = page, pages, page
-  preview.placed_cols, preview.placed_rows = nil, nil
+local function upload_page(preview, png)
+  image_serial = (image_serial + 1) % 0x100000
+  local id = 0xE00000 + image_serial
   local encoded = vim.base64.encode(png)
   for start = 1, #encoded, 4096 do
     local request = { data = encoded:sub(start, start + 4095), m = start + 4095 < #encoded and 1 or 0 }
     if start == 1 then
-      request.a, request.t, request.f, request.i = "t", "d", 100, preview.id
+      request.a, request.t, request.f, request.i = "t", "d", 100, id
     end
     preview.terminal.request(request)
   end
+  return { id = id, width = png_dimension(png, 17), height = png_dimension(png, 21) }
+end
+
+local function show_page(preview, image, page)
+  local previous = preview.image
+  preview.page, preview.image = page, image
+  preview.width, preview.height, preview.id = image.width, image.height, image.id
+  preview.placed_cols, preview.placed_rows = nil, nil
   draw(preview)
+  if previous and previous ~= image and not previous.cached then
+    delete_image(preview, previous)
+  end
 end
 
 local render_pdf = [[
@@ -158,38 +180,50 @@ FitToWidth not { /Scale Scale PreviewHeight PageHeight div min def } if
 PageInfo pdfshowpage runpdfend quit
 ]]
 
-local function refresh(preview, force)
-  if not api.nvim_win_is_valid(preview.win) then
-    return
+local function discard(preview, page)
+  local image = preview.cache[page]
+  preview.cache[page] = nil
+  image.cached = false
+  if image ~= preview.image then
+    delete_image(preview, image)
   end
-  local pdf = preview.pdf
-  if force or not pdf or not vim.uv.fs_stat(pdf) then
-    local ok, file = pcall(api.nvim_buf_call, preview.source, function()
-      return vim.fn.eval("b:vimtex.compiler.get_file('pdf')")
-    end)
-    pdf = ok and file ~= "" and file or nil
-    preview.pdf = pdf
-  end
-  local stat = pdf and vim.uv.fs_stat(pdf)
-  if not stat then
-    if force and not preview.width then
-      set_lines(preview, { "等待 PDF。在左侧保存 .tex 开始编译。" })
-    end
-    return
-  end
-  local pane = viewport(preview)
-  local width = math.max(1, math.floor(pane.cols * pane.cell_width + 0.5))
-  local height = math.max(1, math.floor(pane.rows * pane.cell_height + 0.5))
-  local version = ("%s:%d:%d:%d:%dx%d:%.2f:%s")
-    :format(pdf, stat.size, stat.mtime.sec, stat.mtime.nsec, width, height, preview.zoom, tostring(preview.fit_width))
-  if not force and preview.version == version then
-    return
-  end
-  preview.version = version
-  if preview.job then
-    preview.job:kill(15)
+end
+
+-- Render one page at a time. A pending prefetch becomes the foreground job
+-- when the reader turns to that page.
+local function load_pages(preview)
+  local target = preview.requested
+  local image = preview.cache[target]
+  if image and image ~= preview.image then
+    show_page(preview, image, target)
   end
 
+  for page in pairs(preview.cache) do
+    if math.abs(page - target) > 1 then
+      discard(preview, page)
+    end
+  end
+  local render_page = target
+  if image then
+    render_page = nil
+    for _, page in ipairs({ target + preview.direction, target - preview.direction }) do
+      if page >= 1 and page <= preview.pages and not preview.cache[page] and not preview.failed[page] then
+        render_page = page
+        break
+      end
+    end
+  end
+  if preview.job and preview.render_page == render_page then
+    return
+  end
+  if preview.job then
+    preview.job:kill(15)
+    preview.job = nil
+  end
+  if not render_page then
+    return
+  end
+  preview.render_page = render_page
   local job
   job = vim.system({
     preview.gs,
@@ -202,100 +236,172 @@ local function refresh(preview, force)
     "-dDownScaleFactor=2",
     "-sOutputFile=%stdout",
     "-sstdout=%stderr",
-    "--permit-file-read=" .. pdf,
-    "-sPdfPath=" .. pdf,
-    "-dRequestedPage=" .. preview.requested,
-    "-dPreviewWidth=" .. width,
-    "-dPreviewHeight=" .. height,
+    "--permit-file-read=" .. preview.pdf,
+    "-sPdfPath=" .. preview.pdf,
+    "-dRequestedPage=" .. render_page,
+    "-dPreviewWidth=" .. preview.render_width,
+    "-dPreviewHeight=" .. preview.render_height,
     "-dPreviewZoom=" .. preview.zoom,
     "-dFitToWidth=" .. tostring(preview.fit_width),
     "-c",
     render_pdf,
   }, { timeout = 10000 }, vim.schedule_wrap(function(result)
-    if preview.job ~= job or not api.nvim_win_is_valid(preview.win) then
+    if preview.job ~= job or preview.closed then
       return
     end
     preview.job = nil
     local page, pages = (result.stderr or ""):match("pdf%-preview:(%d+)\n(%d+)")
     local png = result.stdout or ""
     if result.code ~= 0 or not page or #png < 24 or png:sub(1, 8) ~= "\137PNG\r\n\26\n" then
-      preview.requested = preview.page
-      if force then
-        vim.notify("PDF 预览渲染失败。可在预览窗按 r 重试。", vim.log.levels.WARN)
+      preview.failed[render_page] = true
+      if render_page == preview.requested then
+        preview.requested = preview.page
+        if not preview.width then
+          set_lines(preview, { "无法显示此 PDF。请确认文件可以打开，按 r 重试。" })
+        else
+          vim.notify("PDF 预览渲染失败。可在预览窗按 r 重试。", vim.log.levels.WARN)
+        end
       end
       return
     end
-    show_page(preview, png, tonumber(page), tonumber(pages))
+    page = tonumber(page)
+    preview.pages = tonumber(pages)
+    preview.requested = math.min(preview.requested, preview.pages)
+    local rendered = upload_page(preview, png)
+    rendered.cached = true
+    preview.cache[page] = rendered
+    if visible(preview) then
+      load_pages(preview)
+    end
   end))
   preview.job = job
 end
 
-function M.toggle()
-  local tab = api.nvim_get_current_tabpage()
-  local existing = previews[tab]
-  if existing and api.nvim_win_is_valid(existing.win) then
-    api.nvim_win_close(existing.win, false)
+local function refresh(preview, force)
+  if not visible(preview) then
     return
   end
-  if vim.env.ZELLIJ or vim.env.TMUX or (vim.env.TERM_PROGRAM ~= "ghostty" and vim.env.TERM ~= "xterm-ghostty") then
-    vim.notify("PDF 分屏需要直接在 Ghostty 中运行。", vim.log.levels.WARN)
+  local pdf = preview.pdf
+  if preview.source and (force or not pdf or not vim.uv.fs_stat(pdf)) then
+    local ok, file = pcall(api.nvim_buf_call, preview.source, function()
+      return vim.fn.eval("b:vimtex.compiler.get_file('pdf')")
+    end)
+    pdf = ok and file ~= "" and file or nil
+    preview.pdf = pdf
+  end
+  local stat = pdf and vim.uv.fs_stat(pdf)
+  if not stat then
+    if force and not preview.width then
+      set_lines(preview, { preview.source and "等待 PDF。在左侧保存 .tex 开始编译。" or "找不到 PDF 文件。" })
+    end
     return
   end
-  local gs = vim.fn.exepath("gs")
-  if gs == "" then
-    vim.notify("找不到 Ghostscript（gs），无法渲染 PDF。", vim.log.levels.WARN)
+  local pane = viewport(preview)
+  local width = math.max(1, math.floor(pane.cols * pane.cell_width + 0.5))
+  local height = math.max(1, math.floor(pane.rows * pane.cell_height + 0.5))
+  local version = ("%s:%d:%d:%d:%dx%d:%.2f:%s")
+    :format(pdf, stat.size, stat.mtime.sec, stat.mtime.nsec, width, height, preview.zoom, tostring(preview.fit_width))
+  if force or preview.version ~= version then
+    if preview.job then
+      preview.job:kill(15)
+      preview.job = nil
+    end
+    for page in pairs(preview.cache) do
+      discard(preview, page)
+    end
+    preview.version = version
+    preview.render_width, preview.render_height = width, height
+    preview.failed = {}
+  elseif preview.failed[preview.requested] then
     return
   end
+  load_pages(preview)
+end
 
-  local editor = api.nvim_get_current_win()
-  local buf = api.nvim_create_buf(false, true)
+local function viewer_error()
+  if vim.env.ZELLIJ or vim.env.TMUX or (vim.env.TERM_PROGRAM ~= "ghostty" and vim.env.TERM ~= "xterm-ghostty") then
+    return "请直接在 Ghostty 中打开 Neovim 以显示 PDF 页面。"
+  end
+  if vim.fn.executable("gs") == 0 then
+    return "找不到 Ghostscript（gs），无法渲染 PDF。"
+  end
+end
+
+local function attach(buf, win, source, tab, editor)
   local preview = {
     buf = buf,
-    source = api.nvim_get_current_buf(),
-    gs = gs,
+    win = win,
+    source = source,
+    pdf = not source and api.nvim_buf_get_name(buf) or nil,
+    gs = vim.fn.exepath("gs"),
     terminal = require("snacks.image.terminal"),
-    id = 0xE00000 + (vim.fn.getpid() * 37 + buf) % 0x100000,
+    cache = {},
+    failed = {},
+    direction = 1,
     page = 1,
     pages = 1,
     requested = 1,
-    fit_width = true,
+    fit_width = source ~= nil,
     zoom = 1,
     pan_x = 0,
     pan_y = 0,
   }
-  previews[tab] = preview
-  preview.win = api.nvim_open_win(buf, false, { split = "right", win = editor })
-  local available = api.nvim_win_get_width(editor) + api.nvim_win_get_width(preview.win)
-  api.nvim_win_set_width(preview.win, math.floor(available / 2))
-  vim.bo[buf].bufhidden = "wipe"
-  vim.bo[buf].modifiable = false
-  local wo = vim.wo[preview.win]
-  wo.wrap, wo.number, wo.relativenumber, wo.cursorline, wo.list = false, false, false, false, false
-  wo.signcolumn, wo.statuscolumn, wo.foldcolumn, wo.scrolloff = "no", "", "0", 0
-  wo.winbar, wo.winfixbuf = " PDF ", true
+  if tab then
+    previews[tab] = preview
+  end
+  local function configure_window()
+    if not visible(preview) then
+      return
+    end
+    local wo = vim.wo[preview.win]
+    wo.wrap, wo.number, wo.relativenumber, wo.cursorline, wo.list = false, false, false, false, false
+    wo.signcolumn, wo.statuscolumn, wo.foldcolumn, wo.scrolloff = "no", "", "0", 0
+    wo.winbar = " PDF "
+    if source then
+      wo.winfixbuf = true
+    end
+  end
+  configure_window()
 
   local group = api.nvim_create_augroup("LatexPreview" .. buf, { clear = true })
   local timer = assert(vim.uv.new_timer())
   local function cleanup()
-    previews[tab] = nil
+    preview.closed = true
+    if tab then
+      previews[tab] = nil
+    end
     timer:close()
     if preview.job then
       preview.job:kill(15)
       preview.job = nil
     end
-    delete_image(preview)
+    for page in pairs(preview.cache) do
+      discard(preview, page)
+    end
+    delete_image(preview, preview.image)
     api.nvim_del_augroup_by_id(group)
   end
-  api.nvim_create_autocmd("BufWipeout", { group = group, buffer = buf, once = true, callback = cleanup })
+  api.nvim_create_autocmd("BufUnload", { group = group, buffer = buf, once = true, callback = cleanup })
   api.nvim_create_autocmd("VimLeavePre", { group = group, once = true, callback = cleanup })
   api.nvim_create_autocmd("WinResized", { group = group, callback = function() draw(preview) end })
+  api.nvim_create_autocmd({ "BufWinEnter", "WinEnter" }, {
+    group = group,
+    buffer = buf,
+    callback = function()
+      preview.win = api.nvim_get_current_win()
+      configure_window()
+      draw(preview)
+    end,
+  })
   timer:start(700, 700, vim.schedule_wrap(function() refresh(preview) end))
 
   local function page_by(step)
     local page = math.min(preview.pages, math.max(1, preview.requested + step))
     if page ~= preview.requested then
+      preview.direction = step
       preview.requested = page
-      refresh(preview, true)
+      preview.failed[page] = nil
+      refresh(preview)
     end
   end
   vim.keymap.set("n", "j", function() page_by(1) end, { buffer = buf, desc = "Next PDF page" })
@@ -324,13 +430,56 @@ function M.toggle()
   end
   vim.keymap.set("n", "r", function() refresh(preview, true) end, { buffer = buf, desc = "Refresh PDF" })
   vim.keymap.set("n", "q", function()
-    api.nvim_win_close(preview.win, false)
-    if api.nvim_win_is_valid(editor) then
-      api.nvim_set_current_win(editor)
+    if source then
+      api.nvim_win_close(preview.win, false)
+      if api.nvim_win_is_valid(editor) then
+        api.nvim_set_current_win(editor)
+      end
+    else
+      vim.cmd("bdelete")
     end
   end, { buffer = buf, desc = "Close PDF preview" })
   set_lines(preview, { "正在加载 PDF…" })
   refresh(preview, true)
+end
+
+function M.open_pdf(buf)
+  -- Let the Explorer reuse the PDF pane for the next file, even with buftype=nowrite.
+  vim.b[buf].snacks_main = true
+  vim.bo[buf].buftype = "nowrite"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].modeline = false
+  vim.bo[buf].undofile = false
+  vim.bo[buf].filetype = "pdf"
+  local err = viewer_error()
+  if err then
+    set_lines({ buf = buf }, { err })
+    return
+  end
+  attach(buf, vim.fn.win_findbuf(buf)[1])
+end
+
+function M.toggle()
+  local tab = api.nvim_get_current_tabpage()
+  local existing = previews[tab]
+  if existing and visible(existing) then
+    api.nvim_win_close(existing.win, false)
+    return
+  end
+  local err = viewer_error()
+  if err then
+    vim.notify(err, vim.log.levels.WARN)
+    return
+  end
+
+  local source = api.nvim_get_current_buf()
+  local editor = api.nvim_get_current_win()
+  local buf = api.nvim_create_buf(false, true)
+  local win = api.nvim_open_win(buf, false, { split = "right", win = editor })
+  local available = api.nvim_win_get_width(editor) + api.nvim_win_get_width(win)
+  api.nvim_win_set_width(win, math.floor(available / 2))
+  vim.bo[buf].bufhidden = "wipe"
+  attach(buf, win, source, tab, editor)
 end
 
 return M
