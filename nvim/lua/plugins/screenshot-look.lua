@@ -1,3 +1,5 @@
+local image_formats = { "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "heic", "heif", "avif", "ico" }
+
 return {
   {
     "folke/tokyonight.nvim",
@@ -114,6 +116,7 @@ return {
   {
     "folke/snacks.nvim",
     opts = {
+      image = { enabled = true, formats = image_formats, doc = { enabled = false } },
       indent = { chunk = { enabled = true, char = { arrow = "─" } } },
       picker = {
         sources = {
@@ -121,7 +124,8 @@ return {
             layout = { layout = { position = "left", width = 30 } },
             actions = {
               open_selected = function(picker, item, action)
-                if item and not item.dir and item.file and item.file:lower():match("%.pdf$") then
+                local ext = item and not item.dir and item.file and vim.fn.fnamemodify(item.file, ":e"):lower()
+                if ext == "pdf" or vim.tbl_contains(image_formats, ext) then
                   -- Open even from filtered results, where confirm normally just reveals the file.
                   return Snacks.picker.actions.jump(picker, item, action)
                 end
